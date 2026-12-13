@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """
 expiry-board - one board for everything that expires:
-certs, licenses, contracts, warranties.
+certs, licenses, contracts, domains, subscriptions.
 
-Zero-dependency Python 3.8+. Reads a CSV you give it;
-never modifies it.
+Reads a CSV and prints a status board sorted by urgency.
+Exit code 1 if anything is expired or expiring soon, so it
+can gate a cron job / CI check.
 
-Exit codes:
-0 = nothing expired or inside the warning window;
-1 = expired or warning items present;
-2 = usage/file error.
+CSV columns: name,type,expires,owner
+  name    - what it is, e.g. "wildcard TLS cert"
+  type    - cert / license / contract / domain / subscription / ...
+  expires - ISO date, e.g. 2026-09-01
+  owner   - who gets paged (optional)
+
+Usage:
+  python expiry_board.py items.csv
+  python expiry_board.py items.csv --warn-days 45
+  python expiry_board.py items.csv --today 2026-08-10   # for testing
+
+Zero dependencies. Python 3.9+.
 """
 
 import argparse
@@ -18,114 +27,95 @@ import sys
 from datetime import date
 
 
-def parse_date(value):
-    return date.fromisoformat(value.strip())
-
-
-def nonnegative_int(value):
-    n = int(value)
-    if n < 0:
-        raise argparse.ArgumentTypeError("--warn-days must be >= 0")
-    return n
-
-
-def main():
-    ap = argparse.ArgumentParser(
-        description="Board of expiring items, sorted by days left."
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Print an expiry status board from a CSV file."
     )
-    ap.add_argument(
-        "file",
-        help="CSV file with header: name,type,expires,owner",
-    )
-    ap.add_argument(
+    p.add_argument("csv_file", help="CSV with name,type,expires,owner columns")
+    p.add_argument(
         "--warn-days",
-        type=nonnegative_int,
+        type=int,
         default=30,
-        help="Days before expiry that count as WARN (default: 30)",
+        help="flag items expiring within this many days (default: 30)",
     )
-    ap.add_argument(
+    p.add_argument(
         "--today",
-        type=parse_date,
         default=None,
-        help="Override today's date, e.g. 2026-12-31 (default: today)",
+        help="override today's date (ISO format), for testing",
     )
-    args = ap.parse_args()
-    today = args.today or date.today()
-    try:
-        fh = open(args.file, newline="", encoding="utf-8")
-    except OSError as e:
-        print(f"error: cannot read {args.file}: {e}", file=sys.stderr)
-        return 2
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    today = date.fromisoformat(args.today) if args.today else date.today()
+
     rows = []
-    with fh:
-        reader = csv.DictReader(fh)
-        if reader.fieldnames is None:
-            print("error: CSV needs a header: name,type,expires,owner", file=sys.stderr)
-            return 2
-        normalized_fields = [field.strip() for field in reader.fieldnames]
-        required_fields = {"name", "type", "expires", "owner"}
-        if not required_fields.issubset(normalized_fields):
-            print(
-                "error: CSV header is missing one of:"
-                " name,type,expires,owner",
-                file=sys.stderr,
-            )
-            return 2
-        if reader.fieldnames != normalized_fields:
-            print(
-                "error: CSV header names must not contain"
-                " leading/trailing whitespace",
-                file=sys.stderr,
-            )
-            return 2
-        if sorted(normalized_fields) != sorted(required_fields):
-            print(
-                "error: CSV has unexpected column(s):"
-                f" {sorted(set(normalized_fields) - required_fields)}",
-                file=sys.stderr,
-            )
-            return 2
-        for i, row in enumerate(reader, start=2):
-            if None in row:
-                print(
-                    f"error: line {i}: row has more values than the CSV header",
-                    file=sys.stderr,
-                )
-                return 2
-            empty_fields = [
-                field
-                for field in ("name", "type", "expires", "owner")
-                if row.get(field) is None or not row[field].strip()
+    try:
+        with open(args.csv_file, newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            fieldnames = reader.fieldnames or []
+            normalized_fieldnames = [
+                name.strip() if name is not None else name
+                for name in fieldnames
             ]
-            if empty_fields:
-                print(
-                    f"error: line {i}: missing value(s) for "
-                    f"{','.join(empty_fields)}",
-                    file=sys.stderr,
+            if len(set(normalized_fieldnames)) != len(normalized_fieldnames):
+                raise ValueError("duplicate column names in CSV header")
+            reader.fieldnames = normalized_fieldnames
+
+            required = {"name", "type", "expires"}
+            if not required.issubset(set(normalized_fieldnames)):
+                raise ValueError(
+                    "CSV header must include name,type,expires columns"
                 )
-                return 2
-            try:
-                exp = parse_date(row["expires"])
-            except (ValueError, AttributeError):
-                print(
-                    f"error: line {i}: bad expires date {row.get('expires')!r}",
-                    file=sys.stderr,
+
+            for line_no, row in enumerate(reader, start=2):
+                if None in row:
+                    raise ValueError(
+                        f"line {line_no}: too many fields"
+                    )
+                if any(row.get(column) is None for column in required):
+                    raise ValueError(
+                        f"line {line_no}: missing required field(s)"
+                    )
+                if not any((value or "").strip() for value in row.values()):
+                    continue  # skip blank lines
+
+                name = (row.get("name") or "").strip()
+                if not name:
+                    raise ValueError(f"line {line_no}: missing name")
+
+                try:
+                    exp = date.fromisoformat((row.get("expires") or "").strip())
+                except ValueError:
+                    print(
+                        f"warning: line {line_no}: bad date "
+                        f"{row.get('expires')!r}, skipped",
+                        file=sys.stderr,
+                    )
+                    continue
+
+                days = (exp - today).days
+                if days < 0:
+                    status = "EXPIRED"
+                elif days <= args.warn_days:
+                    status = "WARN"
+                else:
+                    status = "OK"
+
+                rows.append(
+                    (
+                        days,
+                        status,
+                        name,
+                        (row.get("type") or "").strip(),
+                        exp.isoformat(),
+                        (row.get("owner") or "").strip(),
+                    )
                 )
-                return 2
-            days = (exp - today).days
-            status = "EXPIRED" if days < 0 else (
-                "WARN" if days <= args.warn_days else "OK"
-            )
-            rows.append(
-                (
-                    days,
-                    status,
-                    row["name"].strip(),
-                    row["type"].strip(),
-                    exp.isoformat(),
-                    row["owner"].strip(),
-                )
-            )
+    except (OSError, ValueError, csv.Error) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
     rows.sort()
 
@@ -138,14 +128,14 @@ def main():
     for days, status, name, item_type, exp, owner in rows:
         print(
             f"{status:<8} {name:<28} {item_type:<12} "
-            f"expires {exp} ({days} days)  owner: {owner}"
+            f"expires {exp}  ({days} days)  owner: {owner}"
         )
 
     expired = sum(1 for row in rows if row[1] == "EXPIRED")
     warn = sum(1 for row in rows if row[1] == "WARN")
 
     print(
-        f"\nExpired: {expired}  Warning: {warn}  "
+        f"\nExpired: {expired}  Warn: {warn}  "
         f"OK: {len(rows) - expired - warn}"
     )
 
